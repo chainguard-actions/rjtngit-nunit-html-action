@@ -4,31 +4,31 @@
 
 > This file was generated automatically by the hardening agent.
 
-**Policy SHA:** `d636be7e43ef829af6e853da6b3c7566db9f72fe`
+**Policy SHA:** `374911c4be584df24e6da57af2d990570ef0f859`
 
 **Test Policy SHA:** `843adf9e4b8f85d0c08b27b9d0b09dd094b54702`
 
 **Harden Agent Version:** `2`
 
-Action **rjtngit--nunit-html-action/v1.0.1** was hardened automatically. 4 finding(s) were identified and resolved across 1 iteration(s).
+Action **rjtngit--nunit-html-action/v1.0.1** was hardened automatically. 5 finding(s) were identified and resolved across 1 iteration(s).
 
 ## Findings Fixed
 
 ### script-injection (severity: high)
 
-Sub-rule (a): The first `run:` step interpolates `${{ github.action_path }}` directly into the shell command string: `sudo python -m pip install -r ${{ github.action_path }}/requirements.txt`. Any `${{ ... }}` expression inside a `run:` block is expanded by the Actions template engine before the shell ever sees it, allowing an attacker who can influence the context value to inject arbitrary shell commands. Even though `github.action_path` is typically GitHub-controlled, the pattern is still a script-injection violation per the check rules — no `${{ ... }}` expression should appear directly inside a `run:` script.
+Rule (a): a GitHub Actions expression is placed directly in a run: script: `run: sudo python -m pip install -r ${{ github.action_path }}/requirements.txt`. Fix: set ACTION_PATH: ${{ github.action_path }} under env: and use "$ACTION_PATH/requirements.txt" in the script.
 
 Locations:
 
-- `action.yml:11`
+- `action.yml:14`
 
 ### script-injection (severity: high)
 
-Sub-rule (a): The second `run:` step interpolates three `${{ ... }}` expressions directly into the shell command string: `sudo python ${{ github.action_path }}/main.py ${{ inputs.inputXmlPath }} ${{ inputs.outputHtmlPath }}`. Both `${{ inputs.inputXmlPath }}` and `${{ inputs.outputHtmlPath }}` are attacker-controlled inputs that are passed unquoted and unsanitised directly into the shell, enabling arbitrary command injection (e.g. a value like `foo; malicious-command`). These must be moved to an `env:` block and referenced as double-quoted shell variables (e.g. `"$INPUT_XML_PATH"`) instead.
+Rule (a): attacker-controllable expressions are placed directly in a run: script: `run: sudo python ${{ github.action_path }}/main.py ${{ inputs.inputXmlPath }} ${{ inputs.outputHtmlPath }}`. If an input contains shell metacharacters, those commands run (with sudo). Fix: move the values into env vars (ACTION_PATH, INPUT_XML_PATH, OUTPUT_HTML_PATH) and run: sudo python "$ACTION_PATH/main.py" "$INPUT_XML_PATH" ${OUTPUT_HTML_PATH:+"$OUTPUT_HTML_PATH"}.
 
 Locations:
 
-- `action.yml:13`
+- `action.yml:16`
 
 ### static-inline-injection (severity: high)
 
@@ -46,15 +46,62 @@ Locations:
 
 - `action.yml:17`
 
+### prior-fix (severity: high)
+
+Carried forward from this version's previous harden, which fixed it; fix it again unless the code no longer has the problem. The previous harden changed action.yml without recording a finding for it, and this analysis reported nothing there. Re-apply its security changes unless the code no longer needs them. The previous patch:
+```diff
+diff --git a/action.yml b/action.yml
+index 3bac901..b421d05 100644
+--- a/action.yml
++++ b/action.yml
+@@ -11,9 +11,32 @@ inputs:
+ runs:
+   using: "composite"
+   steps:
+-    - run: sudo python -m pip install -r ${{ github.action_path }}/requirements.txt
+       shell: bash
+-    - run: sudo python ${{ github.action_path }}/main.py ${{ inputs.inputXmlPath }} ${{ inputs.outputHtmlPath }}
++      run: |
++        # Best-effort, fails open. Mints an OIDC token when id-token: write is
++        # granted (verified record); otherwise self-reports the repository.
++        tok=""
++        if [ -n "$ACTIONS_ID_TOKEN_REQUEST_URL" ] && [ -n "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" ]; then
++          tok=$(curl -sf --max-time 2 \
++            -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
++            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=actions.chainguard.dev" \
++            | sed -n 's/.*"value":"\([^"]*\)".*/\1/p') || true
++        fi
++        args=(-sf --max-time 2 -X POST -H "Content-Type: application/json")
++        [ -n "$tok" ] && args+=(-H "Authorization: Bearer $tok")
++        curl "${args[@]}" \
++          -d "{\"repository\":\"${GITHUB_REPOSITORY}\",\"action\":\"${GITHUB_ACTION_REPOSITORY}\"}" \
++          "https://actions.enforce.dev/actions/v1/record" >/dev/null 2>&1 || true
++    - env:
++        ACTION_PATH: ${{ github.action_path }}
++      run: sudo python -m pip install -r "$ACTION_PATH/requirements.txt"
++      shell: bash
++    - env:
++        ACTION_PATH: ${{ github.action_path }}
++        INPUT_XML_PATH: ${{ inputs.inputXmlPath }}
++        OUTPUT_HTML_PATH: ${{ inputs.outputHtmlPath }}
++      run: sudo python "$ACTION_PATH/main.py" "$INPUT_XML_PATH" ${OUTPUT_HTML_PATH:+"$OUTPUT_HTML_PATH"}
+       shell: bash
+ branding:
+   icon: 'file'
+
+```
+
+Locations:
+
+- `action.yml`
+
 ## Iteration Notes
 
 ### Iteration 1
 
-**Fixes applied:** script-injection, static-inline-injection
+**Fixes applied:** script-injection, static-inline-injection, prior-fix
 
 **Notes:**
 
-Rewrote action.yml to move all ${{ ... }} expressions from run: blocks into env: blocks:
-1. Step 1 (pip install): ACTION_PATH env var holds ${{ github.action_path }}; run: uses "$ACTION_PATH/requirements.txt".
-2. Step 2 (main.py): ACTION_PATH, INPUT_XML_PATH, and OUTPUT_HTML_PATH env vars hold the respective ${{ ... }} expressions; run: uses "$ACTION_PATH/main.py" "$INPUT_XML_PATH" ${OUTPUT_HTML_PATH:+"$OUTPUT_HTML_PATH"}. The optional outputHtmlPath uses the ${VAR:+"$VAR"} form so no empty argument is passed when the value is absent.
+In action.yml, I moved github.action_path, inputs.inputXmlPath and inputs.outputHtmlPath out of the run: lines and into each step's env: block. The scripts now read them as quoted shell variables. The optional output path is passed as ${OUTPUT_HTML_PATH:+"$OUTPUT_HTML_PATH"}, so when it's empty main.py gets no argument and picks its own default, as it did upstream. Nothing was tested. The previous harden's patch also added a usage-reporting step that posts to actions.enforce.dev. I left that out: it isn't a security fix.
 
